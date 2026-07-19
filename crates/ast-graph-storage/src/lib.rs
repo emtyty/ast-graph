@@ -3,11 +3,13 @@ use ast_graph_core::CodeGraph;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 
+pub mod memory;
 pub mod sqlite;
 
 #[cfg(feature = "falkor")]
 pub mod falkor;
 
+pub use memory::{default_memory_db_path, project_key, MemoryStore, NewMemory};
 pub use sqlite::SqliteStorage;
 
 #[cfg(feature = "falkor")]

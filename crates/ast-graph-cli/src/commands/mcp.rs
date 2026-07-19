@@ -9,7 +9,7 @@
 //! `tools/list` payload is built from a static array so the binary stays small.
 
 use anyhow::Result;
-use ast_graph_storage::GraphStorage;
+use ast_graph_storage::{project_key, GraphStorage, MemoryStore, NewMemory};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -219,6 +219,63 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["query"]
             }),
         ),
+        tool_def(
+            "memory_save",
+            "Save a long-term memory (decision, insight, task, or session summary) to the global \
+             cross-repo memory store. Anchor it to symbol names or file paths so future sessions \
+             can recall it when touching that code. Use kind='session' at the end of a session \
+             to record where you left off.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short title"},
+                    "content": {"type": "string", "description": "The fact, decision, or context to remember"},
+                    "kind": {"type": "string", "enum": ["note", "decision", "insight", "task", "session"], "default": "note"},
+                    "anchors": {"type": "array", "items": {"type": "string"}, "description": "Symbol names or file paths this memory is about"},
+                    "tags": {"type": "string", "description": "Space-separated tags"},
+                    "session_id": {"type": "string"}
+                },
+                "required": ["title", "content"]
+            }),
+        ),
+        tool_def(
+            "memory_recall",
+            "Full-text search long-term memories (BM25). Scoped to the current project by \
+             default; set all_projects=true to search memories from every repo. Anchored \
+             symbols are resolved against the live code graph when possible.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "all_projects": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "default": 10}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool_def(
+            "memory_list",
+            "List recent memories for this project (newest first), optionally filtered by kind.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["note", "decision", "insight", "task", "session"]},
+                    "all_projects": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "default": 20}
+                }
+            }),
+        ),
+        tool_def(
+            "memory_resume",
+            "Resume context for this project: the last session summary plus recent memories. \
+             Call this at the start of a session to pick up where the previous session left off.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 10}
+                }
+            }),
+        ),
     ]
 }
 
@@ -234,14 +291,14 @@ fn handle_tool_call(
     id: Option<Value>,
     params: &Value,
     storage: &dyn GraphStorage,
-    _repo_root: &Path,
+    repo_root: &Path,
 ) -> Value {
     let tool = params
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    let result = dispatch(tool, &args, storage);
+    let result = dispatch(tool, &args, storage, repo_root);
     match result {
         Ok(v) => reply(
             id,
@@ -265,7 +322,12 @@ fn handle_tool_call(
     }
 }
 
-fn dispatch(tool: &str, args: &Value, storage: &dyn GraphStorage) -> Result<Value> {
+fn dispatch(
+    tool: &str,
+    args: &Value,
+    storage: &dyn GraphStorage,
+    repo_root: &Path,
+) -> Result<Value> {
     match tool {
         "symbol" => {
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -398,8 +460,121 @@ fn dispatch(tool: &str, args: &Value, storage: &dyn GraphStorage) -> Result<Valu
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             Ok(json!(storage.run_raw_query(q)?))
         }
+        "memory_save" => {
+            let store = MemoryStore::open_default()?;
+            let anchors: Vec<String> = args
+                .get("anchors")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let id = store.save(&NewMemory {
+                project: project_key(repo_root),
+                kind: args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("note")
+                    .to_string(),
+                title: args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("title is required"))?
+                    .to_string(),
+                content: args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("content is required"))?
+                    .to_string(),
+                anchors,
+                tags: args
+                    .get("tags")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                session_id: args
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            })?;
+            Ok(json!({"saved": true, "id": id}))
+        }
+        "memory_recall" => {
+            let store = MemoryStore::open_default()?;
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let all = args
+                .get("all_projects")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let key = project_key(repo_root);
+            let scope = if all { None } else { Some(key.as_str()) };
+            let mut hits = store.search(q, scope, limit)?;
+            for hit in &mut hits {
+                resolve_anchors(hit, storage);
+            }
+            Ok(json!(hits))
+        }
+        "memory_list" => {
+            let store = MemoryStore::open_default()?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let all = args
+                .get("all_projects")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let kind = args.get("kind").and_then(|v| v.as_str());
+            let key = project_key(repo_root);
+            let scope = if all { None } else { Some(key.as_str()) };
+            Ok(json!(store.list(scope, kind, limit)?))
+        }
+        "memory_resume" => {
+            let store = MemoryStore::open_default()?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let mut ctx = store.resume(&project_key(repo_root), limit)?;
+            if let Some(recent) = ctx
+                .get_mut("recent_memories")
+                .and_then(|v| v.as_array_mut())
+            {
+                for m in recent {
+                    resolve_anchors(m, storage);
+                }
+            }
+            Ok(ctx)
+        }
         other => Err(anyhow::anyhow!("unknown tool: {}", other)),
     }
+}
+
+/// Re-resolve a memory's text anchors (symbol names / file paths) against the
+/// live code graph. Anchors are stored as names precisely because NodeIds churn
+/// on re-scan; this attaches the *current* location of each anchor when found.
+fn resolve_anchors(memory: &mut Value, storage: &dyn GraphStorage) {
+    let anchors: Vec<String> = memory
+        .get("anchors")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if anchors.is_empty() {
+        return;
+    }
+    let mut resolved = Vec::with_capacity(anchors.len());
+    for anchor in &anchors {
+        let location = storage
+            .find_symbols(anchor, 1)
+            .ok()
+            .and_then(|hits| hits.into_iter().next());
+        resolved.push(json!({
+            "anchor": anchor,
+            "resolved": location,
+        }));
+    }
+    memory["anchors_resolved"] = json!(resolved);
 }
 
 fn reply(id: Option<Value>, result: Value) -> Value {
