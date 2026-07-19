@@ -201,6 +201,75 @@ enum Commands {
 
     /// Run as an MCP server over stdio (for Claude Code, Cursor, Codex, etc.)
     Mcp,
+
+    /// Long-term cross-repo memory: store and recall session context, decisions,
+    /// and insights. Lives in the global ~/.ast-graph/memory.db, scoped per project.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+
+        /// Project root the memory belongs to (default: current directory).
+        #[arg(long, global = true)]
+        project: Option<PathBuf>,
+
+        /// Path to the memory database (default: ~/.ast-graph/memory.db).
+        #[arg(long, global = true)]
+        memory_db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryAction {
+    /// Save a memory
+    Add {
+        /// Short title
+        title: String,
+        /// Full content (the fact, decision, or context to remember)
+        content: String,
+        /// note | decision | insight | task | session
+        #[arg(short, long, default_value = "note")]
+        kind: String,
+        /// Space-separated tags
+        #[arg(short, long, default_value = "")]
+        tags: String,
+        /// Comma-separated symbol names / file paths this memory is about
+        #[arg(short, long)]
+        anchors: Option<String>,
+        /// Session id grouping memories written together
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Full-text search memories (BM25)
+    Search {
+        query: String,
+        /// Search across every project, not just the current one
+        #[arg(long)]
+        all_projects: bool,
+        #[arg(short, long, default_value = "10")]
+        limit: usize,
+    },
+    /// List recent memories, newest first
+    List {
+        /// Filter by kind (note | decision | insight | task | session)
+        #[arg(short, long)]
+        kind: Option<String>,
+        /// List across every project
+        #[arg(long)]
+        all_projects: bool,
+        #[arg(short, long, default_value = "20")]
+        limit: usize,
+    },
+    /// Show one memory in full
+    Show { id: i64 },
+    /// Archive (soft-delete) a memory
+    Archive { id: i64 },
+    /// "Where did we leave off?" — last session summary + recent memories
+    Resume {
+        #[arg(short, long, default_value = "10")]
+        limit: usize,
+    },
+    /// List every project that has memories
+    Projects,
 }
 
 /// Build the chosen backend. For SQLite we resolve the default path against
@@ -242,6 +311,16 @@ fn main() -> Result<()> {
     } = &cli.command
     {
         return commands::export::run(format, output.as_deref(), *max_tokens);
+    }
+
+    // Memory lives in its own global store — no graph backend needed.
+    if let Commands::Memory {
+        action,
+        project,
+        memory_db,
+    } = &cli.command
+    {
+        return run_memory(action, project.as_deref(), memory_db.as_deref());
     }
 
     // Resolve the default SQLite path against the scan target when available.
@@ -328,7 +407,64 @@ fn main() -> Result<()> {
         Commands::Mcp => {
             commands::mcp::run(storage.as_ref(), &fallback_root)?;
         }
+        Commands::Memory { .. } => unreachable!("handled above"),
     }
 
     Ok(())
+}
+
+fn run_memory(
+    action: &MemoryAction,
+    project: Option<&Path>,
+    memory_db: Option<&Path>,
+) -> Result<()> {
+    let store = match memory_db {
+        Some(p) => ast_graph_storage::MemoryStore::open(p)?,
+        None => ast_graph_storage::MemoryStore::open_default()?,
+    };
+    let project_root = match project {
+        Some(p) => p.to_path_buf(),
+        None => Path::new(".").to_path_buf(),
+    };
+    let project_key = ast_graph_storage::project_key(&project_root);
+
+    match action {
+        MemoryAction::Add {
+            title,
+            content,
+            kind,
+            tags,
+            anchors,
+            session,
+        } => commands::memory::add(
+            &store,
+            &project_key,
+            title,
+            content,
+            kind,
+            tags,
+            anchors.as_deref(),
+            session.as_deref(),
+        ),
+        MemoryAction::Search {
+            query,
+            all_projects,
+            limit,
+        } => {
+            let scope = if *all_projects { None } else { Some(project_key.as_str()) };
+            commands::memory::search(&store, query, scope, *limit)
+        }
+        MemoryAction::List {
+            kind,
+            all_projects,
+            limit,
+        } => {
+            let scope = if *all_projects { None } else { Some(project_key.as_str()) };
+            commands::memory::list(&store, scope, kind.as_deref(), *limit)
+        }
+        MemoryAction::Show { id } => commands::memory::show(&store, *id),
+        MemoryAction::Archive { id } => commands::memory::archive(&store, *id),
+        MemoryAction::Resume { limit } => commands::memory::resume(&store, &project_key, *limit),
+        MemoryAction::Projects => commands::memory::projects(&store),
+    }
 }

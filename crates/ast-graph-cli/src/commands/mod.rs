@@ -12,3 +12,4 @@ pub mod search;
 pub mod routes;
 pub mod processes;
 pub mod mcp;
+pub mod memory;

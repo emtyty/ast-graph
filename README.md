@@ -28,6 +28,7 @@ ast-graph hotspots
 - **Process tracing** — entry-point detection (`main`, route handlers, `test_*` functions) plus a depth-bounded BFS along CALLS edges, surfaced as `Process` nodes with `STEP_IN_PROCESS` edges
 - **Full-text search** — bundled SQLite FTS5 over name + signature + doc comment, BM25-ranked, no extra deps
 - **MCP server** — `ast-graph mcp` speaks JSON-RPC over stdio so Claude Code, Cursor, Codex, Windsurf, and OpenCode can call ast-graph natively
+- **Long-term memory** — a global, cross-repo memory store (`~/.ast-graph/memory.db`) for session summaries, decisions, and insights; symbol-anchored, BM25-searchable, exposed via CLI and MCP so AI sessions can pick up where the last one left off
 - **SQL / Cypher escape hatch** — run arbitrary SQL (SQLite) or Cypher (FalkorDB) against the graph
 - **AI context export** — compact skeleton format for feeding into LLMs
 - **Doc comments captured by default** — function/class/method docstrings, JSDoc, `///` comments, JavaDoc, etc. are stored on every symbol; pass `--no-doc-comments` to skip them for a leaner graph
@@ -116,6 +117,8 @@ ast-graph search "<query>"            Full-text keyword search (BM25 over name+s
 ast-graph routes                      List extracted HTTP routes
 ast-graph processes                   List traced execution flows (entry point + step count)
 ast-graph mcp                         Run as an MCP server over stdio
+ast-graph memory <add|search|list|show|archive|resume|projects>
+                                      Long-term cross-repo memory (global ~/.ast-graph/memory.db)
 ast-graph query "<sql|cypher>"        Run a backend-native query (SQL for SQLite, Cypher for FalkorDB)
 ast-graph stats                       Graph summary: nodes, edges, languages
 ast-graph export --format <fmt>       Export graph (json, dot, ai-context)
@@ -336,6 +339,39 @@ ast-graph blast-radius "getUsers" --depth 4
 # Surfaces every React component that calls fetch('/api/users') — across the network boundary.
 ```
 
+## Long-term memory (cross-session, cross-repo)
+
+CLAUDE.md and per-agent memory files are loaded whole into context — fine for a small project, but they don't scale to big repos or work that spans several repos. ast-graph's memory store is the scalable alternative: a single global SQLite database at `~/.ast-graph/memory.db`, scoped by project, holding as many memories as you like — only the relevant few are recalled into context, ranked by BM25.
+
+- **Global, not per-repo** — one store serves every project; search per-project or across all with `--all-projects`
+- **Survives everything** — re-scans, `scan --clean`, and deleting `.ast-graph/` never touch memories
+- **Symbol-anchored** — memories carry anchors (symbol names / file paths). Anchors are stored as *names*, not NodeIds — NodeIds are line-sensitive hashes that churn on re-scan — and are re-resolved against the live graph at recall time, so a memory about `AuthService.login` still points at the right place after the file moves
+- **Kinds** — `note`, `decision`, `insight`, `task`, and `session` (a "where we left off" summary)
+
+```bash
+# Save a decision, anchored to the code it's about
+ast-graph memory add "Keep confidence tiers" \
+  "Decided to keep tiered edge confidence rather than a boolean." \
+  --kind decision --anchors "Resolver.resolve" --tags "resolver design"
+
+# End of session: record where you left off
+ast-graph memory add "Session 2026-07-20" \
+  "Refactored token validation. TODO: migrate Falkor backend." --kind session
+
+# Next session: pick up the thread
+ast-graph memory resume
+# Last session — Session 2026-07-20
+#   Refactored token validation. TODO: migrate Falkor backend.
+# Recent memories (1):
+#   1. [decision] Keep confidence tiers …
+
+ast-graph memory search "confidence"          # BM25, this project
+ast-graph memory search "auth" --all-projects # across every repo
+ast-graph memory projects                     # which repos have memories
+```
+
+The same store is exposed over MCP (`memory_save`, `memory_recall`, `memory_list`, `memory_resume`), so an AI agent can call `memory_resume` at session start, work with full context from previous sessions, and write back a `session` summary at the end — no context window spent on stale notes, no manual copy-paste between sessions.
+
 ## Full-text search
 
 A SQLite FTS5 virtual table is kept in sync with `nodes` (name + signature + doc_comment). BM25-ranked, no extra deps — bundled with rusqlite.
@@ -367,6 +403,10 @@ Lower scores rank better (FTS5 BM25 convention). Suffix wildcards are appended a
 | `processes` | List traced execution flows |
 | `stats` | Graph summary |
 | `query` | Backend-native SQL / Cypher escape hatch |
+| `memory_save` | Save a long-term memory (decision, insight, task, session summary) |
+| `memory_recall` | BM25 search over memories, project-scoped or cross-repo |
+| `memory_list` | Recent memories, optionally filtered by kind |
+| `memory_resume` | Last session summary + recent memories — the session bootstrap |
 
 ### Setup for Claude Code
 
