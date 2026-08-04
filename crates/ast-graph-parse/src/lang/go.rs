@@ -181,10 +181,13 @@ fn extract_go_import_spec(
         parent: Some(parent_id),
     });
 
+    // Target this file's own Import node by hex NodeId — see the note in
+    // java.rs: name-based resolution fans `"fmt"` out to every file's Import
+    // node, which is quadratic in file count.
     raw_edges.push(RawEdge {
         source: parent_id,
         kind: EdgeKind::Imports,
-        target_name: import_path.to_string(),
+        target_name: id.to_string(),
         target_module: None,
         source_line: node.start_position().row as u32,
     });
@@ -802,8 +805,44 @@ mod tests {
         assert_eq!(imp.kind, SymbolKind::Import);
         assert_eq!(imp.signature.as_deref(), Some("import \"fmt\""));
 
-        let import_edge = edges.iter().find(|e| e.kind == EdgeKind::Imports && e.target_name == "fmt");
+        // The edge targets the Import node's own hex NodeId, not the literal
+        // path — name-based targeting fanned out across every file sharing it.
+        let import_edge = edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Imports && e.target_name == imp.id.to_string());
         assert!(import_edge.is_some(), "IMPORTS edge for fmt missing");
+    }
+
+    /// Regression: identical import paths in different files must not be able
+    /// to resolve to each other (was quadratic in file count).
+    #[test]
+    fn import_edge_targets_own_node_not_shared_text() {
+        fn extract_at(src: &str, path: &str) -> (Vec<SymbolNode>, Vec<RawEdge>) {
+            let extractor = GoExtractor;
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&extractor.tree_sitter_language()).unwrap();
+            let tree = parser.parse(src.as_bytes(), None).unwrap();
+            let r = extractor.extract(src.as_bytes(), &tree, Path::new(path));
+            (r.symbols, r.raw_edges)
+        }
+
+        let src = "package p\nimport \"fmt\"\n";
+        let (syms_a, edges_a) = extract_at(src, "a.go");
+        let (syms_b, edges_b) = extract_at(src, "b.go");
+
+        let imp = |s: &[SymbolNode]| {
+            s.iter().find(|n| n.kind == SymbolKind::Import).cloned().expect("import node")
+        };
+        let edge = |e: &[RawEdge]| {
+            e.iter().find(|x| x.kind == EdgeKind::Imports).cloned().expect("import edge")
+        };
+        let (imp_a, imp_b) = (imp(&syms_a), imp(&syms_b));
+        let (edge_a, edge_b) = (edge(&edges_a), edge(&edges_b));
+
+        assert_eq!(edge_a.target_name, imp_a.id.to_string());
+        assert_eq!(edge_b.target_name, imp_b.id.to_string());
+        assert_ne!(edge_a.target_name, edge_b.target_name);
+        assert_eq!(imp_a.name, "fmt");
     }
 
     #[test]
