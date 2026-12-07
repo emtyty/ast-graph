@@ -81,3 +81,5 @@ install-updater = false
 # of cross-compiling: the tree-sitter grammars and bundled SQLite are C code.
 [workspace.metadata.dist.github-custom-runners]
 aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
+# dist 0.31 defaults to macos-14, which GitHub no longer offers.
+aarch64-apple-darwin = "macos-15"
